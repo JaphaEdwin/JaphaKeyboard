@@ -1,80 +1,251 @@
 import UIKit
 
-// Add to a Custom Keyboard Extension target in Xcode.
 final class KeyboardViewController: UIInputViewController {
     private let preview = UILabel()
-    private let status = UILabel()
-    private let root = UIStackView()
-    private var pending: Task<Void, Never>?
-    private var generation = 0
+    private let detail = UILabel()
+    private let use = UIButton(type: .system)
+    private let direction = UIButton(type: .system)
+    private let liveButton = UIButton(type: .system)
+    private let keys = UIStackView()
+    private var letterKeys: [(UIButton, String)] = []
+    private var shiftKey: UIButton?
+    private var shifted = false
+    private var caps = false
+    private var lastShift = Date.distantPast
+    private var symbols = 0
+    private var live = false
+    private var reverse = false
     private var typed = ""
     private var translated = ""
-    private var reverse = false
-    private var live = false
-    private var shifted = false
-    private var accents = false
+    private var translatedSource = ""
+    private var generation = 0
+    private var pending: Task<Void, Never>?
+    private var cache: [String: String] = [:]
+    private var editing = false
+    private var deleteTimer: Timer?
+    private let feedback = UISelectionFeedbackGenerator()
+    private let session = URLSession(configuration: {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 8
+        c.timeoutIntervalForResource = 12
+        return c
+    }())
+    private let phrases = [
+        "hello": "Bonjour", "good morning": "Bonjour", "good evening": "Bonsoir",
+        "thank you": "Merci", "thank you very much": "Merci beaucoup",
+        "my name": "Mon nom", "how are you": "Comment vas-tu ?",
+        "i don't understand": "Je ne comprends pas.",
+        "i am learning french": "J'apprends le français.",
+        "how much does this cost": "Combien ça coûte ?",
+        "see you tomorrow": "À demain !", "please": "S'il vous plaît",
+        "yes": "Oui", "no": "Non", "excuse me": "Excusez-moi.",
+        "i need help": "J'ai besoin d'aide."
+    ]
+    private func adaptive(_ light: UIColor, _ dark: UIColor) -> UIColor {
+        UIColor { $0.userInterfaceStyle == .dark ? dark : light }
+    }
+    private var keyColor: UIColor { adaptive(.white, UIColor(white: 0.34, alpha: 1)) }
+    private var specialColor: UIColor { adaptive(UIColor(red: 0.69, green: 0.72, blue: 0.77, alpha: 1), UIColor(white: 0.23, alpha: 1)) }
     override func viewDidLoad() {
         super.viewDidLoad()
-        root.axis = .vertical; root.spacing = 5
+        view.backgroundColor = adaptive(UIColor(red: 0.82, green: 0.84, blue: 0.87, alpha: 1), UIColor(white: 0.12, alpha: 1))
+        let root = UIStackView()
+        root.axis = .vertical; root.spacing = 8
         root.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(root)
-        NSLayoutConstraint.activate([root.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 5), root.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -5), root.topAnchor.constraint(equalTo: view.topAnchor, constant: 5), root.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -5)])
-        rebuild()
+        let height = view.heightAnchor.constraint(equalToConstant: 302)
+        height.priority = UILayoutPriority(999)
+        NSLayoutConstraint.activate([height, root.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4), root.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4), root.topAnchor.constraint(equalTo: view.topAnchor, constant: 6), root.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -5)])
+        let bar = UIStackView()
+        bar.axis = .horizontal; bar.spacing = 8; bar.alignment = .center
+        bar.isLayoutMarginsRelativeArrangement = true
+        bar.layoutMargins = UIEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
+        bar.backgroundColor = adaptive(UIColor(white: 0.96, alpha: 1), UIColor(white: 0.20, alpha: 1))
+        bar.layer.cornerRadius = 12
+        bar.heightAnchor.constraint(equalToConstant: 56).isActive = true
+        configureControl(direction, title: "EN → FR") { [weak self] in
+            guard let self else { return }; self.reverse.toggle()
+            self.direction.setTitle(self.reverse ? "FR → EN" : "EN → FR", for: .normal); self.schedule()
+        }
+        direction.widthAnchor.constraint(equalToConstant: 58).isActive = true
+        configureControl(liveButton, title: "Live off") { [weak self] in
+            guard let self else { return }; self.live.toggle()
+            self.liveButton.setTitle(self.live ? "Live on" : "Live off", for: .normal); self.schedule()
+        }
+        liveButton.widthAnchor.constraint(equalToConstant: 50).isActive = true
+        configureControl(use, title: "Use") { [weak self] in self?.apply() }
+        use.widthAnchor.constraint(equalToConstant: 39).isActive = true
+        let labels = UIStackView(arrangedSubviews: [preview, detail])
+        labels.axis = .vertical; labels.spacing = 2
+        preview.font = .systemFont(ofSize: 15, weight: .semibold)
+        preview.numberOfLines = 2; preview.lineBreakMode = .byTruncatingTail
+        detail.font = .systemFont(ofSize: 10, weight: .medium); detail.textColor = .secondaryLabel
+        detail.lineBreakMode = .byTruncatingTail
+        labels.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        for v in [direction, labels, use, liveButton] { bar.addArrangedSubview(v) }
+        root.addArrangedSubview(bar)
+        keys.axis = .vertical; keys.spacing = 9; keys.distribution = .fillEqually
+        root.addArrangedSubview(keys)
+        rebuildKeys()
+        updatePreview("Type to translate", "Live sends text to MyMemory", ready: false)
+        feedback.prepare()
     }
-    private func button(_ title: String, _ action: @escaping () -> Void) -> UIButton {
-        let b = UIButton(type: .system); b.setTitle(title, for: .normal)
-        b.titleLabel?.font = .systemFont(ofSize: 17)
-        b.backgroundColor = .secondarySystemGroupedBackground; b.layer.cornerRadius = 6
+    private func configureControl(_ b: UIButton, title: String, action: @escaping () -> Void) {
+        b.setTitle(title, for: .normal); b.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
+        b.tintColor = .systemBlue
         b.addAction(UIAction { _ in action() }, for: .touchUpInside)
+    }
+    private func key(_ title: String, special: Bool = false, icon: String? = nil, action: @escaping () -> Void) -> UIButton {
+        let b = UIButton(type: .system)
+        b.setTitle(icon == nil ? title : nil, for: .normal)
+        if let icon { b.setImage(UIImage(systemName: icon, withConfiguration: UIImage.SymbolConfiguration(pointSize: 20, weight: .medium)), for: .normal) }
+        b.accessibilityLabel = title
+        b.titleLabel?.font = .systemFont(ofSize: special ? 16 : 25, weight: .regular)
+        b.tintColor = .label
+        b.backgroundColor = special ? specialColor : keyColor
+        b.layer.cornerRadius = 6
+        b.layer.shadowColor = UIColor.black.cgColor; b.layer.shadowOpacity = 0.20
+        b.layer.shadowOffset = CGSize(width: 0, height: 1); b.layer.shadowRadius = 0
+        b.addAction(UIAction { [weak self] _ in
+            self?.feedback.selectionChanged(); self?.feedback.prepare(); action()
+        }, for: .touchUpInside)
+        b.addAction(UIAction { [weak b] _ in b?.alpha = 0.65 }, for: .touchDown)
+        b.addAction(UIAction { [weak b] _ in b?.alpha = 1 }, for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
         return b
     }
-    private func row(_ buttons: [UIButton]) {
-        let r = UIStackView(arrangedSubviews: buttons); r.axis = .horizontal; r.spacing = 4; r.distribution = .fillEqually
-        r.heightAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true; root.addArrangedSubview(r)
+    private func row(_ items: [(UIView, CGFloat)], inset: CGFloat = 0) {
+        let r = UIStackView(); r.axis = .horizontal; r.spacing = 5
+        r.isLayoutMarginsRelativeArrangement = true
+        r.layoutMargins = UIEdgeInsets(top: 0, left: inset, bottom: 0, right: inset)
+        for (v, _) in items { r.addArrangedSubview(v) }
+        if let first = items.first {
+            for (v, weight) in items.dropFirst() {
+                v.widthAnchor.constraint(equalTo: first.0.widthAnchor, multiplier: weight / first.1).isActive = true
+            }
+        }
+        keys.addArrangedSubview(r)
     }
-    private func rebuild() {
-        for v in root.arrangedSubviews { root.removeArrangedSubview(v); v.removeFromSuperview() }
-        preview.numberOfLines = 2; preview.font = .systemFont(ofSize: 16, weight: .medium)
-        preview.text = translated.isEmpty ? "French translation appears here" : translated
-        status.font = .systemFont(ofSize: 11); status.numberOfLines = 2
-        status.text = live ? "Online translation on • text sent to MyMemory" : "Online translation off • tap Live to opt in"
-        root.addArrangedSubview(preview); root.addArrangedSubview(status)
-        row([button(reverse ? "FR → EN" : "EN → FR") { [weak self] in guard let self else { return }; self.reverse.toggle(); self.invalidate(); self.rebuild(); self.schedule() }, button(live ? "Live: ON" : "Live: OFF") { [weak self] in guard let self else { return }; self.live.toggle(); self.invalidate(); self.rebuild(); self.schedule() }, button("Use") { [weak self] in self?.apply() }])
-        let rows = accents ? ["éèêëàâçùû", "îïôœü0123", "456789.,?!"] : ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
-        for letters in rows { row(letters.map { c in let s = shifted ? String(c).uppercased() : String(c); return button(s) { [weak self] in self?.insert(s) } }) }
-        row([button("🌐") { [weak self] in self?.reset(); self?.advanceToNextInputMode() }, button("⇧") { [weak self] in guard let self else { return }; self.shifted.toggle(); self.rebuild() }, button("é123") { [weak self] in guard let self else { return }; self.accents.toggle(); self.rebuild() }, button("space") { [weak self] in self?.insert(" ") }, button("⌫") { [weak self] in self?.erase() }, button("↵") { [weak self] in self?.textDocumentProxy.insertText("\n"); self?.reset() }])
+    private func letter(_ s: String) -> UIButton {
+        let b = key(s) { [weak self] in
+            guard let self else { return }
+            self.insert(self.shifted && self.symbols == 0 ? s.uppercased() : s)
+            if self.shifted && !self.caps { self.shifted = false; self.updateShift() }
+        }
+        letterKeys.append((b,s))
+        return b
     }
-    private func invalidate() { generation += 1; pending?.cancel(); translated = ""; preview.text = "…" }
-    private func reset() { typed = ""; invalidate(); preview.text = "Type to translate" }
-    private func insert(_ s: String) { textDocumentProxy.insertText(s); typed += s; schedule() }
-    private func erase() { textDocumentProxy.deleteBackward(); if !typed.isEmpty { typed.removeLast() }; schedule() }
+    private func rebuildKeys() {
+        deleteTimer?.invalidate(); deleteTimer = nil
+        for v in keys.arrangedSubviews { keys.removeArrangedSubview(v); v.removeFromSuperview() }
+        letterKeys.removeAll()
+        let lines = symbols == 0 ? ["qwertyuiop","asdfghjkl","zxcvbnm"] : symbols == 1 ? ["1234567890","-/:;()$&@",".,?!'"] : ["éèêëàâçùû","îïôœüæÿ","«»…–_"]
+        row(lines[0].map { (letter(String($0)), 1) })
+        row(lines[1].map { (letter(String($0)), 1) }, inset: symbols == 0 ? 18 : 8)
+        let shift = key(symbols == 0 ? "Shift" : symbols == 1 ? "éàç" : "123", special: true, icon: symbols == 0 ? "shift" : nil) { [weak self] in
+            guard let self else { return }
+            if self.symbols != 0 { self.symbols = self.symbols == 1 ? 2 : 1; self.rebuildKeys(); return }
+            let now = Date()
+            if now.timeIntervalSince(self.lastShift) < 0.32 { self.caps = true; self.shifted = true }
+            else { self.caps = false; self.shifted.toggle() }
+            self.lastShift = now; self.updateShift()
+        }
+        shiftKey = shift
+        let del = key("Delete", special: true, icon: "delete.left") { [weak self] in self?.erase() }
+        del.addAction(UIAction { [weak self] _ in
+            self?.deleteTimer?.invalidate()
+            self?.deleteTimer = Timer.scheduledTimer(withTimeInterval: 0.38, repeats: false) { [weak self] _ in
+                self?.erase()
+                self?.deleteTimer = Timer.scheduledTimer(withTimeInterval: 0.085, repeats: true) { [weak self] _ in self?.erase() }
+            }
+        }, for: .touchDown)
+        del.addAction(UIAction { [weak self] _ in self?.deleteTimer?.invalidate(); self?.deleteTimer = nil }, for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
+        row([(shift,1.3)] + lines[2].map { (letter(String($0)), 1) } + [(del,1.3)])
+        let numbers = key(symbols == 0 ? "123" : "ABC", special: true) { [weak self] in
+            guard let self else { return }; self.symbols = self.symbols == 0 ? 1 : 0; self.rebuildKeys()
+        }
+        let globe = key("Next keyboard", special: true, icon: "globe") { [weak self] in self?.reset(); self?.advanceToNextInputMode() }
+        let accent = key("éà", special: true) { [weak self] in
+            guard let self else { return }; self.symbols = self.symbols == 2 ? 0 : 2; self.rebuildKeys()
+        }
+        let space = key("space") { [weak self] in self?.insert(" ") }
+        space.titleLabel?.font = .systemFont(ofSize: 16)
+        let enter = key("Return", special: true, icon: "return") { [weak self] in self?.insert("\n"); self?.reset() }
+        row([(numbers,1.25),(globe,1),(accent,1),(space,4.4),(enter,1.8)])
+        updateShift()
+    }
+    private func updateShift() {
+        guard symbols == 0 else { return }
+        for (b,s) in letterKeys { b.setTitle(shifted ? s.uppercased() : s, for: .normal) }
+        shiftKey?.setImage(UIImage(systemName: caps ? "capslock.fill" : shifted ? "shift.fill" : "shift"), for: .normal)
+    }
+    private func updatePreview(_ text: String, _ note: String, ready: Bool) {
+        preview.text = text; detail.text = note; use.isEnabled = ready
+    }
+    private func reset() {
+        pending?.cancel(); generation += 1; typed = ""; translated = ""; translatedSource = ""
+        updatePreview("Type to translate", live ? "Live · MyMemory" : "Tap Live for online translation", ready: false)
+    }
+    private func insert(_ s: String) {
+        editing = true; textDocumentProxy.insertText(s); typed += s; editing = false
+        schedule()
+    }
+    private func erase() {
+        editing = true; textDocumentProxy.deleteBackward(); if !typed.isEmpty { typed.removeLast() }; editing = false
+        schedule()
+    }
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        if !typed.isEmpty && !(textDocumentProxy.documentContextBeforeInput?.hasSuffix(typed) ?? false) { reset() }
+        if !editing && !typed.isEmpty && !(textDocumentProxy.documentContextBeforeInput?.hasSuffix(typed) ?? false) { reset() }
+    }
+    private func publish(_ value: String, source: String, note: String) {
+        translated = value; translatedSource = source; updatePreview(value, note, ready: true)
     }
     private func schedule() {
-        invalidate()
-        let text = typed, id = generation, pair = reverse ? "fr|en" : "en|fr"
-        guard live, hasFullAccess else { preview.text = "Enable Live and Full Access for translation"; return }
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { preview.text = "Type to translate"; return }
-        guard text.utf8.count <= 500 else { preview.text = "Start a shorter phrase (500-byte limit)"; return }
+        generation += 1; pending?.cancel(); translated = ""; translatedSource = ""; use.isEnabled = false
+        let source = typed, text = source.trimmingCharacters(in: .whitespacesAndNewlines), id = generation
+        guard !text.isEmpty else { updatePreview("Type to translate", live ? "Live · MyMemory" : "Tap Live for online translation", ready: false); return }
+        let normalized = text.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".!? "))
+        let cacheKey = (reverse ? "fr|" : "en|") + text
+        if let value = cache[cacheKey] { publish(value, source: source, note: "Saved translation"); return }
+        if !reverse, let value = phrases[normalized] { publish(value, source: source, note: "Instant · offline phrase"); return }
+        if reverse, let match = phrases.first(where: { $0.value.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".!? ")) == normalized }) { publish(match.key, source: source, note: "Instant · offline phrase"); return }
+        guard live && hasFullAccess else { updatePreview("Translation paused", "Enable Live and Full Access", ready: false); return }
+        guard text.utf8.count <= 500 else { updatePreview("Phrase too long", "Limit: 500 UTF-8 bytes", ready: false); return }
+        detail.text = "Typing…"; let pair = reverse ? "fr|en" : "en|fr"
         pending = Task { [weak self] in
             do {
-                try await Task.sleep(nanoseconds: 700_000_000)
+                try await Task.sleep(nanoseconds: 450_000_000)
+                guard let self, !Task.isCancelled, self.generation == id else { return }
+                self.detail.text = "Translating…"
                 var url = URLComponents(string: "https://api.mymemory.translated.net/get")!
                 url.queryItems = [URLQueryItem(name: "q", value: text), URLQueryItem(name: "langpair", value: pair)]
-                let (data, response) = try await URLSession.shared.data(from: url.url!)
-                guard !Task.isCancelled, let self, self.generation == id else { return }
-                guard (response as? HTTPURLResponse)?.statusCode == 200, let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any], obj["responseStatus"] as? Int == 200, let result = obj["responseData"] as? [String: Any], let value = result["translatedText"] as? String else { self.preview.text = "Translation unavailable or limit reached"; return }
-                self.translated = value; self.preview.text = value
-            } catch { if !Task.isCancelled, let self, self.generation == id { self.preview.text = "Translation unavailable" } }
+                let (data, response) = try await self.session.data(from: url.url!)
+                guard !Task.isCancelled, self.generation == id else { return }
+                guard (response as? HTTPURLResponse)?.statusCode == 200,
+                      let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      obj["responseStatus"] as? Int == 200,
+                      let result = obj["responseData"] as? [String: Any],
+                      let value = result["translatedText"] as? String else {
+                    self.updatePreview("Translation unavailable", "Service limit or error", ready: false); return
+                }
+                if self.cache.count >= 150 { self.cache.removeAll(keepingCapacity: true) }
+                self.cache[cacheKey] = value
+                self.publish(value, source: source, note: "Tap Use to replace")
+            } catch {
+                if !Task.isCancelled, let self, self.generation == id { self.updatePreview("Translation unavailable", "Check internet or retry", ready: false) }
+            }
         }
     }
     private func apply() {
-        guard !translated.isEmpty, !typed.isEmpty, textDocumentProxy.selectedText == nil, textDocumentProxy.documentContextBeforeInput?.hasSuffix(typed) == true else { return }
-        let value = translated
+        guard !translated.isEmpty, typed == translatedSource, !typed.isEmpty,
+              (textDocumentProxy.selectedText ?? "").isEmpty,
+              textDocumentProxy.documentContextBeforeInput?.hasSuffix(typed) == true else { return }
+        let value = translated; editing = true
         for _ in typed { textDocumentProxy.deleteBackward() }
-        textDocumentProxy.insertText(value); reset()
+        textDocumentProxy.insertText(value); editing = false; reset()
     }
-    override func viewWillDisappear(_ animated: Bool) { super.viewWillDisappear(animated); reset() }
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated); deleteTimer?.invalidate(); reset()
+        live = false; liveButton.setTitle("Live off", for: .normal)
+    }
 }
