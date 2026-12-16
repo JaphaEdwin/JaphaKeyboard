@@ -22,6 +22,8 @@ jobs:
       - name: Generate Xcode project
         run: |
           brew install xcodegen
+          swift Scripts/GenerateIcon.swift
+          sips -g pixelWidth -g pixelHeight -g hasAlpha App/Assets.xcassets/AppIcon.appiconset/AppIcon.png
           xcodegen generate
       - name: Compile device build
         run: |
@@ -32,6 +34,8 @@ jobs:
           set -euxo pipefail
           APP=build/Build/Products/Release-iphoneos/JaphaKeyboard.app
           test -f "$APP/JaphaKeyboard"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName' "$APP/Info.plist" | grep -Fx AppIcon
+          find "$APP" -maxdepth 1 -name 'AppIcon*.png' -print | grep .
           test -f "$APP/PlugIns/JaphaExtension.appex/JaphaExtension"
           /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$APP/PlugIns/JaphaExtension.appex/Info.plist" | grep -Fx com.apple.keyboard-service
           for PLIST in "$APP/Info.plist" "$APP/PlugIns/JaphaExtension.appex/Info.plist"; do
