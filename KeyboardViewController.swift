@@ -28,7 +28,7 @@ final class KeyboardViewController: UIInputViewController {
     private var generation = 0
     private var pending: Task<Void, Never>?
     private var cache: [String: String] = [:]
-    private var editing = false
+    private var isApplyingInput = false
     private var deleteTimer: Timer?
     private let feedback = UISelectionFeedbackGenerator()
     private let session = URLSession(configuration: {
@@ -220,7 +220,7 @@ final class KeyboardViewController: UIInputViewController {
         updatePreview("Type to translate", live ? "Live · Apple offline first" : "Tap Live to translate", ready: false)
     }
     private func insert(_ s: String) {
-        editing = true; textDocumentProxy.insertText(s); typed += s; editing = false
+        isApplyingInput = true; textDocumentProxy.insertText(s); typed += s; isApplyingInput = false
         if s == " " && !caps {
             let sentence = (textDocumentProxy.documentContextBeforeInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if let last = sentence.last, ".!?".contains(last) { shifted = true; updateShift() }
@@ -228,12 +228,12 @@ final class KeyboardViewController: UIInputViewController {
         refreshSuggestions(); schedule()
     }
     private func erase() {
-        editing = true; textDocumentProxy.deleteBackward(); if !typed.isEmpty { typed.removeLast() }; editing = false
+        isApplyingInput = true; textDocumentProxy.deleteBackward(); if !typed.isEmpty { typed.removeLast() }; isApplyingInput = false
         refreshSuggestions(); schedule()
     }
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        if !editing && !typed.isEmpty && !(textDocumentProxy.documentContextBeforeInput?.hasSuffix(typed) ?? false) { reset() }
+        if !isApplyingInput && !typed.isEmpty && !(textDocumentProxy.documentContextBeforeInput?.hasSuffix(typed) ?? false) { reset() }
     }
     private func currentWord() -> String {
         String(typed.split(whereSeparator: { !$0.isLetter && $0 != "'" && $0 != "’" }).last ?? "")
@@ -259,9 +259,9 @@ final class KeyboardViewController: UIInputViewController {
         guard i < suggestionButtons.count, let value = suggestionButtons[i].title(for: .normal) else { return }
         let word = currentWord()
         guard !word.isEmpty, typed.hasSuffix(word), textDocumentProxy.documentContextBeforeInput?.hasSuffix(word) == true else { return }
-        editing = true
+        isApplyingInput = true
         for _ in word { textDocumentProxy.deleteBackward(); typed.removeLast() }
-        textDocumentProxy.insertText(value + " "); typed += value + " "; editing = false
+        textDocumentProxy.insertText(value + " "); typed += value + " "; isApplyingInput = false
         refreshSuggestions(); schedule()
     }
     private func publish(_ value: String, source: String, note: String) {
@@ -328,9 +328,9 @@ final class KeyboardViewController: UIInputViewController {
         guard !translated.isEmpty, typed == translatedSource, !typed.isEmpty,
               (textDocumentProxy.selectedText ?? "").isEmpty,
               textDocumentProxy.documentContextBeforeInput?.hasSuffix(typed) == true else { return }
-        let value = translated; editing = true
+        let value = translated; isApplyingInput = true
         for _ in typed { textDocumentProxy.deleteBackward() }
-        textDocumentProxy.insertText(value); editing = false; reset()
+        textDocumentProxy.insertText(value); isApplyingInput = false; reset()
     }
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated); deleteTimer?.invalidate(); reset()
