@@ -26,6 +26,13 @@ jobs:
           test -f "$APP/JaphaKeyboard"
           test -f "$APP/PlugIns/JaphaExtension.appex/JaphaExtension"
           /usr/libexec/PlistBuddy -c 'Print :NSExtension:NSExtensionPointIdentifier' "$APP/PlugIns/JaphaExtension.appex/Info.plist" | grep -Fx com.apple.keyboard-service
+          for PLIST in "$APP/Info.plist" "$APP/PlugIns/JaphaExtension.appex/Info.plist"; do
+            plutil -lint "$PLIST"
+            for KEY in CFBundleName CFBundleIdentifier CFBundleExecutable CFBundlePackageType CFBundleVersion CFBundleShortVersionString; do
+              VALUE=$(/usr/libexec/PlistBuddy -c "Print :$KEY" "$PLIST")
+              test -n "$VALUE"
+            done
+          done
           mkdir -p Payload
           cp -R "$APP" Payload/
           zip -qry JaphaKeyboard-unsigned.ipa Payload
