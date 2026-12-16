@@ -1,4 +1,7 @@
 import UIKit
+#if canImport(Translation)
+import Translation
+#endif
 
 final class KeyboardViewController: UIInputViewController {
     private let preview = UILabel()
@@ -14,6 +17,10 @@ final class KeyboardViewController: UIInputViewController {
     private var lastShift = Date.distantPast
     private var symbols = 0
     private var live = false
+    private var online = false
+    private let checker = UITextChecker()
+    private let suggestions = UIStackView()
+    private var suggestionButtons: [UIButton] = []
     private var reverse = false
     private var typed = ""
     private var translated = ""
@@ -53,7 +60,7 @@ final class KeyboardViewController: UIInputViewController {
         root.axis = .vertical; root.spacing = 8
         root.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(root)
-        let height = view.heightAnchor.constraint(equalToConstant: 302)
+        let height = view.heightAnchor.constraint(equalToConstant: 340)
         height.priority = UILayoutPriority(999)
         NSLayoutConstraint.activate([height, root.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4), root.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4), root.topAnchor.constraint(equalTo: view.topAnchor, constant: 6), root.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -5)])
         let bar = UIStackView()
@@ -84,10 +91,27 @@ final class KeyboardViewController: UIInputViewController {
         labels.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         for v in [direction, labels, use, liveButton] { bar.addArrangedSubview(v) }
         root.addArrangedSubview(bar)
+        liveButton.menu = UIMenu(children: [
+            UIAction(title: "Offline first (private)") { [weak self] _ in self?.online = false; self?.live = true; self?.liveButton.setTitle("Live on", for: .normal); self?.schedule() },
+            UIAction(title: "Allow MyMemory online fallback") { [weak self] _ in self?.online = true; self?.live = true; self?.liveButton.setTitle("Live on", for: .normal); self?.schedule() },
+            UIAction(title: "Pause translation") { [weak self] _ in self?.live = false; self?.online = false; self?.liveButton.setTitle("Live off", for: .normal); self?.schedule() }
+        ])
+        liveButton.showsMenuAsPrimaryAction = true
+        suggestions.axis = .horizontal; suggestions.distribution = .fillEqually; suggestions.spacing = 4
+        suggestions.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        for i in 0..<3 {
+            let b = UIButton(type: .system)
+            b.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
+            b.titleLabel?.lineBreakMode = .byTruncatingTail
+            b.addAction(UIAction { [weak self] _ in self?.acceptSuggestion(i) }, for: .touchUpInside)
+            suggestions.addArrangedSubview(b); suggestionButtons.append(b)
+        }
+        root.addArrangedSubview(suggestions)
         keys.axis = .vertical; keys.spacing = 9; keys.distribution = .fillEqually
         root.addArrangedSubview(keys)
         rebuildKeys()
-        updatePreview("Type to translate", "Live sends text to MyMemory", ready: false)
+        updatePreview("Type to translate", "Live: Apple offline first", ready: false)
+        shifted = true; updateShift(); refreshSuggestions()
         feedback.prepare()
     }
     private func configureControl(_ b: UIButton, title: String, action: @escaping () -> Void) {
@@ -130,6 +154,16 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             self.insert(self.shifted && self.symbols == 0 ? s.uppercased() : s)
             if self.shifted && !self.caps { self.shifted = false; self.updateShift() }
+        }
+        let variants: [String: String] = ["a":"àâäæ", "e":"éèêë", "i":"îï", "o":"ôöœ", "u":"ùûü", "c":"ç", "y":"ÿ"]
+        if symbols == 0, let options = variants[s] {
+            b.menu = UIMenu(children: options.map { ch in
+                UIAction(title: String(ch)) { [weak self] _ in
+                    guard let self else { return }
+                    self.insert(self.shifted ? String(ch).uppercased() : String(ch))
+                    if !self.caps { self.shifted = false; self.updateShift() }
+                }
+            })
         }
         letterKeys.append((b,s))
         return b
@@ -183,19 +217,52 @@ final class KeyboardViewController: UIInputViewController {
     }
     private func reset() {
         pending?.cancel(); generation += 1; typed = ""; translated = ""; translatedSource = ""
-        updatePreview("Type to translate", live ? "Live · MyMemory" : "Tap Live for online translation", ready: false)
+        updatePreview("Type to translate", live ? "Live · Apple offline first" : "Tap Live to translate", ready: false)
     }
     private func insert(_ s: String) {
         editing = true; textDocumentProxy.insertText(s); typed += s; editing = false
-        schedule()
+        if s == " " && !caps {
+            let sentence = (textDocumentProxy.documentContextBeforeInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let last = sentence.last, ".!?".contains(last) { shifted = true; updateShift() }
+        }
+        refreshSuggestions(); schedule()
     }
     private func erase() {
         editing = true; textDocumentProxy.deleteBackward(); if !typed.isEmpty { typed.removeLast() }; editing = false
-        schedule()
+        refreshSuggestions(); schedule()
     }
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
         if !editing && !typed.isEmpty && !(textDocumentProxy.documentContextBeforeInput?.hasSuffix(typed) ?? false) { reset() }
+    }
+    private func currentWord() -> String {
+        String(typed.split(whereSeparator: { !$0.isLetter && $0 != "'" && $0 != "’" }).last ?? "")
+    }
+    private func refreshSuggestions() {
+        guard !suggestionButtons.isEmpty else { return }
+        let word = currentWord()
+        let active = typed.last?.isLetter == true
+        var values: [String] = []
+        if active && !word.isEmpty {
+            let lang = reverse ? "fr_FR" : "en_US"
+            let range = NSRange(location: 0, length: word.utf16.count)
+            if checker.rangeOfMisspelledWord(in: word, range: range, startingAt: 0, wrap: false, language: lang).location != NSNotFound {
+                values += checker.guesses(forWordRange: range, in: word, language: lang) ?? []
+            }
+            values += checker.completions(forPartialWordRange: range, in: word, language: lang) ?? []
+        }
+        var seen = Set<String>()
+        values = values.filter { seen.insert($0).inserted && $0 != word }
+        for (i,b) in suggestionButtons.enumerated() { b.setTitle(i < values.count ? values[i] : nil, for: .normal); b.isEnabled = i < values.count }
+    }
+    private func acceptSuggestion(_ i: Int) {
+        guard i < suggestionButtons.count, let value = suggestionButtons[i].title(for: .normal) else { return }
+        let word = currentWord()
+        guard !word.isEmpty, typed.hasSuffix(word), textDocumentProxy.documentContextBeforeInput?.hasSuffix(word) == true else { return }
+        editing = true
+        for _ in word { textDocumentProxy.deleteBackward(); typed.removeLast() }
+        textDocumentProxy.insertText(value + " "); typed += value + " "; editing = false
+        refreshSuggestions(); schedule()
     }
     private func publish(_ value: String, source: String, note: String) {
         translated = value; translatedSource = source; updatePreview(value, note, ready: true)
@@ -203,20 +270,41 @@ final class KeyboardViewController: UIInputViewController {
     private func schedule() {
         generation += 1; pending?.cancel(); translated = ""; translatedSource = ""; use.isEnabled = false
         let source = typed, text = source.trimmingCharacters(in: .whitespacesAndNewlines), id = generation
-        guard !text.isEmpty else { updatePreview("Type to translate", live ? "Live · MyMemory" : "Tap Live for online translation", ready: false); return }
+        guard !text.isEmpty else { updatePreview("Type to translate", live ? "Live · Apple offline first" : "Tap Live to translate", ready: false); return }
         let normalized = text.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".!? "))
         let cacheKey = (reverse ? "fr|" : "en|") + text
         if let value = cache[cacheKey] { publish(value, source: source, note: "Saved translation"); return }
         if !reverse, let value = phrases[normalized] { publish(value, source: source, note: "Instant · offline phrase"); return }
         if reverse, let match = phrases.first(where: { $0.value.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".!? ")) == normalized }) { publish(match.key, source: source, note: "Instant · offline phrase"); return }
-        guard live && hasFullAccess else { updatePreview("Translation paused", "Enable Live and Full Access", ready: false); return }
+        guard live else { updatePreview("Translation paused", "Tap Live to enable", ready: false); return }
         guard text.utf8.count <= 500 else { updatePreview("Phrase too long", "Limit: 500 UTF-8 bytes", ready: false); return }
         detail.text = "Typing…"; let pair = reverse ? "fr|en" : "en|fr"
         pending = Task { [weak self] in
             do {
                 try await Task.sleep(nanoseconds: 450_000_000)
                 guard let self, !Task.isCancelled, self.generation == id else { return }
-                self.detail.text = "Translating…"
+                self.detail.text = "Translating on device…"
+                #if canImport(Translation)
+                if #available(iOS 26.0, *) {
+                    let sourceLanguage = Locale.Language(identifier: pair == "fr|en" ? "fr" : "en")
+                    let targetLanguage = Locale.Language(identifier: pair == "fr|en" ? "en" : "fr")
+                    do {
+                        let engine = TranslationSession(installedSource: sourceLanguage, target: targetLanguage)
+                        let result = try await engine.translate(text)
+                        guard !Task.isCancelled, self.generation == id else { return }
+                        if self.cache.count >= 150 { self.cache.removeAll(keepingCapacity: true) }
+                        self.cache[cacheKey] = result.targetText
+                        self.publish(result.targetText, source: source, note: "Apple · on device")
+                        return
+                    } catch {
+                        guard !Task.isCancelled, self.generation == id else { return }
+                    }
+                }
+                #endif
+                guard self.online && self.hasFullAccess else {
+                    self.updatePreview("Offline translation unavailable", "Download EN + FR or enable online fallback", ready: false); return
+                }
+                self.detail.text = "MyMemory · online"
                 var url = URLComponents(string: "https://api.mymemory.translated.net/get")!
                 url.queryItems = [URLQueryItem(name: "q", value: text), URLQueryItem(name: "langpair", value: pair)]
                 let (data, response) = try await self.session.data(from: url.url!)
@@ -246,6 +334,6 @@ final class KeyboardViewController: UIInputViewController {
     }
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated); deleteTimer?.invalidate(); reset()
-        live = false; liveButton.setTitle("Live off", for: .normal)
+        live = false; online = false; liveButton.setTitle("Live off", for: .normal)
     }
 }
