@@ -16,7 +16,7 @@ final class KeyboardViewController: UIInputViewController {
     private var caps = false
     private var lastShift = Date.distantPast
     private var symbols = 0
-    private var live = false
+    private var live = true
     private var online = false
     private let checker = UITextChecker()
     private var suggestionWork: DispatchWorkItem?
@@ -59,6 +59,9 @@ final class KeyboardViewController: UIInputViewController {
     private var specialColor: UIColor { adaptive(UIColor(red: 0.69, green: 0.72, blue: 0.77, alpha: 1), UIColor(white: 0.23, alpha: 1)) }
     override func viewDidLoad() {
         super.viewDidLoad()
+        live = UserDefaults.standard.object(forKey: "japha.live") as? Bool ?? true
+        // Online fallback remains opt-in for each keyboard session.
+        online = false
         view.backgroundColor = adaptive(UIColor(red: 0.82, green: 0.84, blue: 0.87, alpha: 1), UIColor(white: 0.12, alpha: 1))
         let root = UIStackView()
         root.axis = .vertical; root.spacing = 8
@@ -79,8 +82,9 @@ final class KeyboardViewController: UIInputViewController {
             self.direction.setTitle(self.reverse ? "FR → EN" : "EN → FR", for: .normal); self.schedule()
         }
         direction.widthAnchor.constraint(equalToConstant: 58).isActive = true
-        configureControl(liveButton, title: "Live off") { [weak self] in
+        configureControl(liveButton, title: live ? "Live on" : "Live off") { [weak self] in
             guard let self else { return }; self.live.toggle()
+            UserDefaults.standard.set(self.live, forKey: "japha.live")
             self.liveButton.setTitle(self.live ? "Live on" : "Live off", for: .normal); self.schedule()
         }
         liveButton.widthAnchor.constraint(equalToConstant: 50).isActive = true
@@ -96,9 +100,9 @@ final class KeyboardViewController: UIInputViewController {
         for v in [direction, labels, use, liveButton] { bar.addArrangedSubview(v) }
         root.addArrangedSubview(bar)
         liveButton.menu = UIMenu(children: [
-            UIAction(title: "Offline first (private)") { [weak self] _ in self?.online = false; self?.live = true; self?.liveButton.setTitle("Live on", for: .normal); self?.schedule() },
-            UIAction(title: "Allow MyMemory online fallback") { [weak self] _ in self?.online = true; self?.live = true; self?.liveButton.setTitle("Live on", for: .normal); self?.schedule() },
-            UIAction(title: "Pause translation") { [weak self] _ in self?.live = false; self?.online = false; self?.liveButton.setTitle("Live off", for: .normal); self?.schedule() }
+            UIAction(title: "Offline first (private)") { [weak self] _ in self?.online = false; self?.live = true; UserDefaults.standard.set(true, forKey: "japha.live"); self?.liveButton.setTitle("Live on", for: .normal); self?.schedule() },
+            UIAction(title: "Allow MyMemory online fallback") { [weak self] _ in self?.online = true; self?.live = true; UserDefaults.standard.set(true, forKey: "japha.live"); self?.liveButton.setTitle("Live on", for: .normal); self?.schedule() },
+            UIAction(title: "Pause translation") { [weak self] _ in self?.live = false; self?.online = false; UserDefaults.standard.set(false, forKey: "japha.live"); self?.liveButton.setTitle("Live off", for: .normal); self?.schedule() }
         ])
         liveButton.showsMenuAsPrimaryAction = true
         suggestions.axis = .horizontal; suggestions.distribution = .fillEqually; suggestions.spacing = 4
@@ -114,7 +118,7 @@ final class KeyboardViewController: UIInputViewController {
         keys.axis = .vertical; keys.spacing = 9; keys.distribution = .fillEqually
         root.addArrangedSubview(keys)
         rebuildKeys()
-        updatePreview("Type to translate", "Live: Apple offline first", ready: false)
+        updatePreview("Type to translate", live ? "Live · Apple offline first" : "Tap Live to translate", ready: false)
         shifted = true; updateShift(); refreshSuggestions()
     }
     private func configureControl(_ b: UIButton, title: String, action: @escaping () -> Void) {
@@ -307,6 +311,7 @@ final class KeyboardViewController: UIInputViewController {
         generation += 1; pending?.cancel(); translated = ""; translatedSource = ""; use.isEnabled = false
         let source = typed, text = source.trimmingCharacters(in: .whitespacesAndNewlines), id = generation
         guard !text.isEmpty else { updatePreview("Type to translate", live ? "Live · Apple offline first" : "Tap Live to translate", ready: false); return }
+        guard live else { updatePreview("Translation paused", "Tap Live to enable", ready: false); return }
         let normalized = text.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".!? "))
         let cacheKey = (reverse ? "fr|" : "en|") + text
         if let value = cache[cacheKey] { publish(value, source: source, note: "Saved translation"); return }
@@ -370,6 +375,6 @@ final class KeyboardViewController: UIInputViewController {
     }
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated); deleteTimer?.invalidate(); contextWork?.cancel(); reset()
-        live = false; online = false; liveButton.setTitle("Live off", for: .normal)
+        online = false; liveButton.setTitle(live ? "Live on" : "Live off", for: .normal)
     }
 }
