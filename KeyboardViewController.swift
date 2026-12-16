@@ -19,7 +19,11 @@ final class KeyboardViewController: UIInputViewController {
     private var live = false
     private var online = false
     private let checker = UITextChecker()
-    private let suggestions = UIStackView()
+    private var suggestionWork: DispatchWorkItem?
+    private var inputWork: DispatchWorkItem?
+    private var suggestionSource = ""
+    private var suggestionCache: [String: [String]] = [:]
+        private let suggestions = UIStackView()
     private var suggestionButtons: [UIButton] = []
     private var reverse = false
     private var typed = ""
@@ -30,7 +34,7 @@ final class KeyboardViewController: UIInputViewController {
     private var cache: [String: String] = [:]
     private var isApplyingInput = false
     private var deleteTimer: Timer?
-    private let feedback = UISelectionFeedbackGenerator()
+    
     private let session = URLSession(configuration: {
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 8
@@ -112,7 +116,6 @@ final class KeyboardViewController: UIInputViewController {
         rebuildKeys()
         updatePreview("Type to translate", "Live: Apple offline first", ready: false)
         shifted = true; updateShift(); refreshSuggestions()
-        feedback.prepare()
     }
     private func configureControl(_ b: UIButton, title: String, action: @escaping () -> Void) {
         b.setTitle(title, for: .normal); b.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
@@ -131,10 +134,10 @@ final class KeyboardViewController: UIInputViewController {
         b.layer.shadowColor = UIColor.black.cgColor; b.layer.shadowOpacity = 0.20
         b.layer.shadowOffset = CGSize(width: 0, height: 1); b.layer.shadowRadius = 0
         b.addAction(UIAction { [weak self] _ in
-            self?.feedback.selectionChanged(); self?.feedback.prepare(); action()
+            action()
         }, for: .touchUpInside)
-        b.addAction(UIAction { [weak b] _ in b?.alpha = 0.65 }, for: .touchDown)
-        b.addAction(UIAction { [weak b] _ in b?.alpha = 1 }, for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
+        b.addAction(UIAction { [weak b] _ in UIView.performWithoutAnimation { b?.alpha = 0.65 } }, for: .touchDown)
+        b.addAction(UIAction { [weak b] _ in UIView.performWithoutAnimation { b?.alpha = 1 } }, for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
         return b
     }
     private func row(_ items: [(UIView, CGFloat)], inset: CGFloat = 0) {
@@ -216,8 +219,11 @@ final class KeyboardViewController: UIInputViewController {
         preview.text = text; detail.text = note; use.isEnabled = ready
     }
     private func reset() {
+        contextWork?.cancel()
+        inputWork?.cancel(); suggestionWork?.cancel(); suggestionSource = ""
         pending?.cancel(); generation += 1; typed = ""; translated = ""; translatedSource = ""
         updatePreview("Type to translate", live ? "Live · Apple offline first" : "Tap Live to translate", ready: false)
+        for b in suggestionButtons { b.setTitle(nil, for: .normal); b.isEnabled = false }
     }
     private func insert(_ s: String) {
         isApplyingInput = true; textDocumentProxy.insertText(s); typed += s; isApplyingInput = false
@@ -225,15 +231,40 @@ final class KeyboardViewController: UIInputViewController {
             let sentence = (textDocumentProxy.documentContextBeforeInput ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if let last = sentence.last, ".!?".contains(last) { shifted = true; updateShift() }
         }
-        refreshSuggestions(); schedule()
+        queueInputUpdates()
     }
     private func erase() {
         isApplyingInput = true; textDocumentProxy.deleteBackward(); if !typed.isEmpty { typed.removeLast() }; isApplyingInput = false
-        refreshSuggestions(); schedule()
+        queueInputUpdates()
     }
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        if !isApplyingInput && !typed.isEmpty && !(textDocumentProxy.documentContextBeforeInput?.hasSuffix(typed) ?? false) { reset() }
+        guard !isApplyingInput, !typed.isEmpty else { return }
+        // Host context is checked after typing settles, and again before replacement.
+        queueContextCheck()
+    }
+    private var contextWork: DispatchWorkItem?
+    private func queueContextCheck() {
+        contextWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isApplyingInput, !self.typed.isEmpty else { return }
+            if !(self.textDocumentProxy.documentContextBeforeInput?.hasSuffix(self.typed) ?? false) { self.reset() }
+        }
+        contextWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+    private func queueInputUpdates() {
+        // The host insertion is already complete. Cancel stale output immediately,
+        // but perform dictionary lookups and preview updates only after a quiet interval.
+        generation += 1; pending?.cancel(); translated = ""; translatedSource = ""
+        if use.isEnabled { use.isEnabled = false }
+        inputWork?.cancel(); suggestionWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.schedule() }
+        inputWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10, execute: work)
+        let words = DispatchWorkItem { [weak self] in self?.refreshSuggestions() }
+        suggestionWork = words
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28, execute: words)
     }
     private func currentWord() -> String {
         String(typed.split(whereSeparator: { !$0.isLetter && $0 != "'" && $0 != "’" }).last ?? "")
@@ -243,13 +274,18 @@ final class KeyboardViewController: UIInputViewController {
         let word = currentWord()
         let active = typed.last?.isLetter == true
         var values: [String] = []
-        if active && !word.isEmpty {
+        suggestionSource = active ? word : ""
+        let cacheKey = (reverse ? "fr|" : "en|") + word
+        if active, let cached = suggestionCache[cacheKey] { values = cached }
+        else if active && !word.isEmpty && word.count <= 32 {
             let lang = reverse ? "fr_FR" : "en_US"
             let range = NSRange(location: 0, length: word.utf16.count)
             if checker.rangeOfMisspelledWord(in: word, range: range, startingAt: 0, wrap: false, language: lang).location != NSNotFound {
                 values += checker.guesses(forWordRange: range, in: word, language: lang) ?? []
             }
             values += checker.completions(forPartialWordRange: range, in: word, language: lang) ?? []
+            if suggestionCache.count >= 128 { suggestionCache.removeAll(keepingCapacity: true) }
+            suggestionCache[cacheKey] = Array(values.prefix(12))
         }
         var seen = Set<String>()
         values = values.filter { seen.insert($0).inserted && $0 != word }
@@ -258,11 +294,11 @@ final class KeyboardViewController: UIInputViewController {
     private func acceptSuggestion(_ i: Int) {
         guard i < suggestionButtons.count, let value = suggestionButtons[i].title(for: .normal) else { return }
         let word = currentWord()
-        guard !word.isEmpty, typed.hasSuffix(word), textDocumentProxy.documentContextBeforeInput?.hasSuffix(word) == true else { return }
+        guard !word.isEmpty, word == suggestionSource, typed.last?.isLetter == true, typed.hasSuffix(word), textDocumentProxy.documentContextBeforeInput?.hasSuffix(word) == true else { return }
         isApplyingInput = true
         for _ in word { textDocumentProxy.deleteBackward(); typed.removeLast() }
         textDocumentProxy.insertText(value + " "); typed += value + " "; isApplyingInput = false
-        refreshSuggestions(); schedule()
+        queueInputUpdates()
     }
     private func publish(_ value: String, source: String, note: String) {
         translated = value; translatedSource = source; updatePreview(value, note, ready: true)
@@ -333,7 +369,7 @@ final class KeyboardViewController: UIInputViewController {
         textDocumentProxy.insertText(value); isApplyingInput = false; reset()
     }
     override func viewWillDisappear(_ animated: Bool) {
-        super.viewWillDisappear(animated); deleteTimer?.invalidate(); reset()
+        super.viewWillDisappear(animated); deleteTimer?.invalidate(); contextWork?.cancel(); reset()
         live = false; online = false; liveButton.setTitle("Live off", for: .normal)
     }
 }
